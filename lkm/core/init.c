@@ -134,6 +134,22 @@ int __init kernelpatch_init(void)
 		logke("stage 0 failed: patch memory %d\n", rc);
 		return rc;
 	}
+	/* The CFI guard has to be armed before anything is hooked.
+	 *
+	 * selinux_hook calls kernel functions through addresses kallsyms handed
+	 * back, and those carry no KCFI type hash, so a check emitted anywhere
+	 * along the path fails and kernel/cfi.c turns it into an Oops - which on
+	 * this kernel is an immediate panic (CONFIG_PANIC_ON_OOPS=y,
+	 * CONFIG_PANIC_TIMEOUT=-1) and then a hypervisor watchdog reset.
+	 * kp_callN() avoids the check the compiler would emit at our own call
+	 * sites, but the kernel's slow path is still reachable, so neuter it here
+	 * while nothing is hooked yet. */
+	KP_STAGE_ENTER(0, "cfi guard");
+	rc = kp_cfi_guard_init();
+	if (rc) {
+		logke("stage 0 failed: cfi guard %d\n", rc);
+		return rc;
+	}
 	KP_STAGE_DONE(0);
 	if (kp_stage < 1)
 		KP_STAGE_STOP(0);
