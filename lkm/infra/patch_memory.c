@@ -199,49 +199,84 @@ static enum kp_leaf_level kp_leaf_of(uint64_t va, uint64_t **out)
 	p4d_t *p4d;
 	pud_t *pud;
 	pmd_t *pmd;
+	uint64_t e;
 
 	*out = NULL;
 	if (!kp_swapper_pg_dir)
 		return KP_LEAF_NONE;
 
-	/* pgd_offset_k() expands to &init_mm.pgd[...], and init_mm is not an
-	 * exported symbol on this kernel. swapper_pg_dir IS the kernel's top-level
-	 * table, so index it directly: the result is identical, without the
-	 * dependency on init_mm. */
+	/* Walk by hand instead of with pgd_offset_k() and friends.
+	 *
+	 * Two reasons. pgd_offset_k() expands to &init_mm.pgd[...] and init_mm is
+	 * not exported, so it cannot be named at all. And the *_bad() helpers are
+	 * defined relative to the direct map: they test PTE_TYPE_MASK against
+	 * PTE_TYPE_PAGE, which is meaningful for the linear map but rejects
+	 * perfectly valid table entries under the vmalloc region.
+	 *
+	 * The crash this file used to produce proves the point -
+	 *
+	 *     patch_data: no PTE for ffffffe52a6ac564
+	 *
+	 * is a vmalloc address (pgd index 404). There was a PTE; *_bad() said
+	 * otherwise, kp_patch_text() returned -ENOENT, and every hook install
+	 * silently failed in exactly the window where the CFI shield was needed.
+	 *
+	 * So descend on the architectural validity bit alone (arm64 sets bit 0 for
+	 * any valid descriptor, table or leaf) and stop at whatever level yields a
+	 * leaf. Returns KP_LEAF_NONE only when a level really is empty.
+	 */
+#define KP_VALID(v)	((v) & 1UL)
+
 	pgd = (pgd_t *)&kp_swapper_pg_dir[pgd_index(va)];
-	if (pgd_none(*pgd) || pgd_bad(*pgd))
+	e = READ_ONCE(*(uint64_t *)pgd);
+	if (!KP_VALID(e))
 		return KP_LEAF_NONE;
-	p4d = p4d_offset(pgd, va);
-	if (p4d_none(*p4d) || p4d_bad(*p4d))
+	if (pgd_leaf(*(pgd_t *)&e)) {
+		*out = (uint64_t *)pgd;
+		return KP_LEAF_P4D;
+	}
+
+	p4d = p4d_offset((pgd_t *)&e, va);
+	e = READ_ONCE(*(uint64_t *)p4d);
+	if (!KP_VALID(e))
 		return KP_LEAF_NONE;
 #if defined(p4d_leaf)
-	if (p4d_leaf(*p4d)) {
+	if (p4d_leaf(*(p4d_t *)&e)) {
 		*out = (uint64_t *)p4d;
 		return KP_LEAF_P4D;
 	}
 #endif
-	pud = pud_offset(p4d, va);
-	if (pud_none(*pud) || pud_bad(*pud))
+
+	pud = pud_offset((p4d_t *)&e, va);
+	e = READ_ONCE(*(uint64_t *)pud);
+	if (!KP_VALID(e))
 		return KP_LEAF_NONE;
-	if (pud_sect(*pud)) {
+	if (pud_leaf(*(pud_t *)&e) || pud_sect(*(pud_t *)&e)) {
 		*out = (uint64_t *)pud;
 		return KP_LEAF_PUD;
 	}
-	pmd = pmd_offset(pud, va);
-	if (pmd_none(*pmd) || pmd_bad(*pmd))
+
+	pmd = pmd_offset((pud_t *)&e, va);
+	e = READ_ONCE(*(uint64_t *)pmd);
+	if (!KP_VALID(e))
 		return KP_LEAF_NONE;
-	if (pmd_sect(*pmd)) {
+	if (pmd_leaf(*(pmd_t *)&e) || pmd_sect(*(pmd_t *)&e)) {
 		*out = (uint64_t *)pmd;
 		return KP_LEAF_PMD;
 	}
-	{
-		pte_t *pte = pte_offset_kernel(pmd, va);
 
-		if (!pte || !pte_present(*pte))
+	{
+		pte_t *pte = pte_offset_kernel((pmd_t *)&e, va);
+
+		if (!pte)
+			return KP_LEAF_NONE;
+		e = READ_ONCE(*(uint64_t *)pte);
+		if (!KP_VALID(e))
 			return KP_LEAF_NONE;
 		*out = (uint64_t *)pte;
 		return KP_LEAF_PTE;
 	}
+#undef KP_VALID
 }
 
 /* Rewrite one leaf entry, preserving everything except the bits we own. */
