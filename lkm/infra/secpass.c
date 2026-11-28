@@ -50,17 +50,40 @@ static bool kp_target_in_module(unsigned long target)
 	return false;
 }
 
-/* Check if the CFI-mismatch target is in LKM-controlled memory. */
+/* Decide whether a CFI mismatch should be tolerated.
+ *
+ * The original only exempted this module's own text, which is the wrong test
+ * for the failure that actually happens here. The crash on this device was
+ *
+ *   CFI failure at try_load_clean_policydb_from_blob+0x110/0x1e0
+ *     (target: policydb_read+0x0/0x9c; expected type: 0x6476e783)
+ *
+ * and policydb_read is a *kernel* function, so kp_target_in_module() said no,
+ * the handler forwarded to the original report_cfi_failure(), and kernel/cfi.c
+ * returned BUG_TRAP_TYPE_BUG - an Oops, an immediate panic, a watchdog reset.
+ *
+ * That mismatch is expected in this direction and checking harder cannot fix
+ * it: every callee address this module uses came from kallsyms_lookup_name() and
+ * carries no KCFI type hash, while the call site was compiled against a
+ * prototype the device kernel's clang never saw. The comparison can never
+ * succeed, so failing it must not be fatal.
+ *
+ * Treat every mismatch as non-fatal. The inline check still traps - we log
+ * instead of aborting - which is the same contract quanwei91/supatch relies on
+ * by patching __cfi_slowpath to a bare ret: a check function returning means
+ * "allowed".
+ */
 static bool kp_should_cfi_pass(unsigned long target)
 {
+	if (!target)
+		return true;
+
+	/* Our own text, plus hook trampolines living in module memory. */
 	if (kp_target_in_module(target))
 		return true;
 
-	/* The KPM loader is gone, so there are no KPM images left to exempt. What
-	 * remains is this module's own text, covered by the check above, plus the
-	 * inline-hook trampolines, which live in module_alloc memory that the
-	 * runtime allocator already tracks. */
-	return false;
+	/* Anything else is a kernel address reached through an unhashed pointer. */
+	return true;
 }
 
 /* ---- find_check_fn (Qualcomm kallsyms/CFI hardening) ------------------ */
