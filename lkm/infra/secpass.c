@@ -71,16 +71,42 @@
 #include <linux/errno.h>
 #include <linux/kallsyms.h>
 #include <linux/module.h>
+#include <linux/string.h>
 #include <linux/types.h>
 
 #include "../include/kp_lkm.h"
 #include "../include/kp_call.h"
 #include "patch_memory.h"
 
-/* aarch64 encodings, written as words so no assembler is involved. */
-#define KP_A64_MOV_W0_1	0x52800020u	/* mov w0, #1  (BUG_TRAP_TYPE_WARN) */
-#define KP_A64_RET	0xd65f03c0u	/* ret                              */
-#define KP_A64_NOP	0xd503201f	/* nop                              */
+/* Machine code comes from the compiler, never from hand.
+ *
+ * Writing "0x52800020 is mov w0,#1" means trusting my recall of the MOVZ
+ * immediate encoding. These two stubs let the assembler decide, and the patcher
+ * copies their bytes at runtime - so whatever the encoding actually is, it is
+ * the right one for the target that will execute it.
+ *
+ * They are naked so nothing gets prepended: the first instruction of
+ * kp_cfi_warn_stub IS the first instruction we want at report_cfi_failure.
+ * noinline + used keep them out of the inliner and the dead-code pass; secpass.o
+ * is already built with -fno-lto so they survive to the object file.
+ */
+__attribute__((naked, no_sanitize("cfi"), used, noinline))
+static void kp_cfi_warn_stub(void)
+{
+	__asm__ __volatile__(
+		"mov  w0, #1\n\t"	/* BUG_TRAP_TYPE_WARN */
+		"ret\n\t");
+}
+
+__attribute__((naked, no_sanitize("cfi"), used, noinline))
+static void kp_cfi_nop_stub(void)
+{
+	__asm__ __volatile__("nop\n\t");
+}
+
+/* Bytes of the two stubs, read at init. */
+static u32 kp_cfi_warn_words[2];
+static u32 kp_cfi_nop_word;
 
 /* How many leading instructions to rewrite. report_cfi_failure() is four
  * arguments in and one value out, so its prologue always occupies at least a
@@ -117,12 +143,28 @@ static int kp_cfi_neuter_report(void)
 	 * kp_patch_text(), i.e. ordinary text stores, no code allocation.
 	 *
 	 * The original words are kept so module exit can restore them. */
+	/* Take the instruction bytes from the stubs the compiler emitted. */
+	memcpy(kp_cfi_warn_words, (const void *)kp_cfi_warn_stub,
+	       sizeof(kp_cfi_warn_words));
+	memcpy(&kp_cfi_nop_word, (const void *)kp_cfi_nop_stub,
+	       sizeof(kp_cfi_nop_word));
+
+	logki("cfi: stub bytes mov=%08x ret=%08x nop=%08x\n",
+	      kp_cfi_warn_words[0], kp_cfi_warn_words[1], kp_cfi_nop_word);
+
+	/* A stub that did not come out as two instructions would mean the
+	 * compiler emitted something we did not expect; refuse rather than
+	 * write garbage into a kernel function. */
+	if (kp_cfi_warn_words[0] == kp_cfi_warn_words[1] ||
+	    kp_cfi_warn_words[1] == kp_cfi_nop_word) {
+		logke("cfi: stub disassembly unexpected, refusing to patch\n");
+		return -EINVAL;
+	}
+
 	for (i = 0; i < KP_CFI_PATCH_WORDS; i++) {
 		kp_cfi_report_orig[i] = READ_ONCE(*(u32 *)(addr + i * 4));
 		addrs[i] = (void *)(addr + i * 4);
-		words[i] = (i == 0) ? KP_A64_MOV_W0_1
-			  : (i == 1) ? KP_A64_RET
-				     : KP_A64_NOP;
+		words[i] = (i < 2) ? kp_cfi_warn_words[i] : kp_cfi_nop_word;
 	}
 
 	if (kp_patch_text((void *)addr, words, sizeof(words),
