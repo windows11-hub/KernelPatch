@@ -159,7 +159,10 @@ static u32 kp_cfi_ret_plain_orig;
 __attribute__((no_sanitize("cfi")))
 static int kp_cfi_patch_one(unsigned long addr, u32 *orig)
 {
+	void *addrs[1];
+	uint32_t values[1];
 	u32 word;
+	int rc;
 
 	if (!addr)
 		return -ENOENT;
@@ -170,11 +173,28 @@ static int kp_cfi_patch_one(unsigned long addr, u32 *orig)
 		return 0;
 	}
 
-	if (kp_patch_text((void *)addr, &(u32){ KP_ARM64_RET }, sizeof(u32),
-			  KP_PATCH_TEXT_FLUSH_DCACHE | KP_PATCH_TEXT_FLUSH_ICACHE)) {
-		logkw("cfi ret: patch failed at %px\n", (void *)addr);
-		return -EIO;
+	/* Go through hotpatch(), not kp_patch_text() directly.
+	 *
+	 * This function rewrites the first instruction of __cfi_slowpath, which is
+	 * called from every indirect call the kernel cannot resolve - i.e. on many
+	 * CPUs at once. Writing those four bytes without stopping the other cores
+	 * leaves one of them executing a half-updated instruction stream, which is
+	 * an undefined-instruction fault, an Oops, and with PANIC_ON_OOPS=y an
+	 * immediate panic.
+	 *
+	 * hotpatch() wraps the same store in stop_machine(), so every other CPU is
+	 * parked while the word changes and resumes on the new instruction. That is
+	 * the only safe way to patch live text.
+	 */
+	addrs[0] = (void *)addr;
+	values[0] = KP_ARM64_RET;
+
+	rc = hotpatch(addrs, values, 1);
+	if (rc) {
+		logkw("cfi ret: hotpatch failed at %px rc=%d\n", (void *)addr, rc);
+		return rc;
 	}
+
 	*orig = word;
 	logki("cfi ret: %px (0x%08x -> ret)\n", (void *)addr, word);
 	return 0;
@@ -290,16 +310,18 @@ void kp_bypass_kcfi_exit(void)
 		__backup_cfi_slowpath = NULL;
 	}
 	if (kp_cfi_ret_diag_addr && kp_cfi_ret_diag_orig) {
-		kp_patch_text((void *)kp_cfi_ret_diag_addr, &kp_cfi_ret_diag_orig,
-			      sizeof(u32), KP_PATCH_TEXT_FLUSH_DCACHE |
-					   KP_PATCH_TEXT_FLUSH_ICACHE);
+		void *a[1] = { (void *)kp_cfi_ret_diag_addr };
+		uint32_t v[1] = { kp_cfi_ret_diag_orig };
+
+		(void)hotpatch(a, v, 1);
 		kp_cfi_ret_diag_addr = 0;
 		kp_cfi_ret_diag_orig = 0;
 	}
 	if (kp_cfi_ret_plain_addr && kp_cfi_ret_plain_orig) {
-		kp_patch_text((void *)kp_cfi_ret_plain_addr, &kp_cfi_ret_plain_orig,
-			      sizeof(u32), KP_PATCH_TEXT_FLUSH_DCACHE |
-					   KP_PATCH_TEXT_FLUSH_ICACHE);
+		void *a[1] = { (void *)kp_cfi_ret_plain_addr };
+		uint32_t v[1] = { kp_cfi_ret_plain_orig };
+
+		(void)hotpatch(a, v, 1);
 		kp_cfi_ret_plain_addr = 0;
 		kp_cfi_ret_plain_orig = 0;
 	}
