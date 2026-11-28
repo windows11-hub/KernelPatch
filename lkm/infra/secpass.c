@@ -17,6 +17,7 @@
 #include <hook.h>
 
 #include "../include/kp_call.h"
+#include "patch_memory.h"
 
 struct pt_regs;
 
@@ -146,6 +147,61 @@ static void __replace_cfi_slowpath(uint64_t id, void *ptr, void *diag)
 		 (unsigned long)ptr, (unsigned long)diag);
 }
 
+/* ---- hook-free fallback: patch the slow path to `ret` ----------------- */
+
+#define KP_ARM64_RET 0xd65f03c0u
+
+static unsigned long kp_cfi_ret_diag_addr;
+static unsigned long kp_cfi_ret_plain_addr;
+static u32 kp_cfi_ret_diag_orig;
+static u32 kp_cfi_ret_plain_orig;
+
+__attribute__((no_sanitize("cfi")))
+static int kp_cfi_patch_one(unsigned long addr, u32 *orig)
+{
+	u32 word;
+
+	if (!addr)
+		return -ENOENT;
+
+	word = READ_ONCE(*(u32 *)addr);
+	if (word == KP_ARM64_RET) {
+		*orig = 0;
+		return 0;
+	}
+
+	if (kp_patch_text((void *)addr, &(u32){ KP_ARM64_RET }, sizeof(u32),
+			  KP_PATCH_TEXT_FLUSH_DCACHE | KP_PATCH_TEXT_FLUSH_ICACHE)) {
+		logkw("cfi ret: patch failed at %px\n", (void *)addr);
+		return -EIO;
+	}
+	*orig = word;
+	logki("cfi ret: %px (0x%08x -> ret)\n", (void *)addr, word);
+	return 0;
+}
+
+/* Neutralize both slow-path entry points without using the hook engine. */
+__attribute__((no_sanitize("cfi")))
+static void kp_cfi_patch_slowpath_to_ret(void)
+{
+	unsigned long addr;
+
+	addr = kallsyms_lookup_name("__cfi_slowpath_diag");
+	if (addr && !kp_cfi_ret_diag_addr) {
+		if (!kp_cfi_patch_one(addr, &kp_cfi_ret_diag_orig))
+			kp_cfi_ret_diag_addr = addr;
+	}
+
+	addr = kallsyms_lookup_name("__cfi_slowpath");
+	if (addr && addr != kp_cfi_ret_diag_addr && !kp_cfi_ret_plain_addr) {
+		if (!kp_cfi_patch_one(addr, &kp_cfi_ret_plain_orig))
+			kp_cfi_ret_plain_addr = addr;
+	}
+
+	if (!kp_cfi_ret_diag_addr && !kp_cfi_ret_plain_addr)
+		logkw("cfi ret: neither slowpath symbol resolved\n");
+}
+
 /* ---- public ----------------------------------------------------------- */
 
 static unsigned long kp_find_check_fn_addr;
@@ -187,6 +243,29 @@ int kp_bypass_kcfi(void)
 			logkw("hook __cfi_slowpath_diag error: %d\n", rc);
 	}
 
+	/*
+	 * Second, hook-free path: overwrite the first instruction of the slow path
+	 * with `ret`.
+	 *
+	 * The hooks above are the precise instrument - they inspect the target and
+	 * only swallow mismatches. But every one of them goes through hook(), which
+	 * needs an executable trampoline from kp_alloc_exec(). On this device that
+	 * allocation is not reliable (the log shows hotpatch failing with -ENOENT
+	 * for a vmalloc trampoline), and when it fails silently there is no CFI
+	 * shield at all - which is precisely the window in which selinux_hook then
+	 * ran and died on a policydb_read type-hash mismatch.
+	 *
+	 * Patching the entry to `ret` needs no trampoline: it is a four-byte store
+	 * into kernel text, which kp_patch_text() already does. It is cruder - the
+	 * whole slow path becomes a no-op instead of filtering - but it cannot fail
+	 * for lack of executable memory, and a no-op slow path is exactly what
+	 * supatch settles on for this kernel generation.
+	 *
+	 * Done after the hooks so that when hooking works the precise version wins;
+	 * when it does not, this still holds.
+	 */
+	kp_cfi_patch_slowpath_to_ret();
+
 	logki("CFI bypass ready\n");
 	return rc;
 }
@@ -209,6 +288,20 @@ void kp_bypass_kcfi_exit(void)
 		unhook((void *)kp_cfi_slowpath_addr);
 		kp_cfi_slowpath_addr = 0;
 		__backup_cfi_slowpath = NULL;
+	}
+	if (kp_cfi_ret_diag_addr && kp_cfi_ret_diag_orig) {
+		kp_patch_text((void *)kp_cfi_ret_diag_addr, &kp_cfi_ret_diag_orig,
+			      sizeof(u32), KP_PATCH_TEXT_FLUSH_DCACHE |
+					   KP_PATCH_TEXT_FLUSH_ICACHE);
+		kp_cfi_ret_diag_addr = 0;
+		kp_cfi_ret_diag_orig = 0;
+	}
+	if (kp_cfi_ret_plain_addr && kp_cfi_ret_plain_orig) {
+		kp_patch_text((void *)kp_cfi_ret_plain_addr, &kp_cfi_ret_plain_orig,
+			      sizeof(u32), KP_PATCH_TEXT_FLUSH_DCACHE |
+					   KP_PATCH_TEXT_FLUSH_ICACHE);
+		kp_cfi_ret_plain_addr = 0;
+		kp_cfi_ret_plain_orig = 0;
 	}
 	logki("CFI bypass unhooked\n");
 }
