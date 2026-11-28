@@ -343,8 +343,22 @@ static int kp_make_executable(void *addr, unsigned long size)
 		touched++;
 	}
 
-	if (!touched)
-		logkw("make_executable: no entry changed for %px..%px\n", addr, addr + size);
+	/* Failing here must be loud and fatal, not a warning.
+	 *
+	 * This used to log and return 0 regardless. kp_alloc_exec() then handed the
+	 * caller memory whose pages were never made executable, hotpatch() wrote a
+	 * trampoline into it, and the first BR into that trampoline faulted - an
+	 * Oops, an immediate panic with CONFIG_PANIC_ON_OOPS=y, and a watchdog
+	 * reset, with nothing in the log pointing at the real cause.
+	 *
+	 * Now: if not a single page changed, the mapping is unusable and the caller
+	 * gets an error so no hook is installed at all.
+	 */
+	if (!touched) {
+		logke("make_executable: no entry changed for %px..%px (walk found no leaf)\n",
+		      addr, addr + size);
+		return -EFAULT;
+	}
 
 	/* The instruction cache still holds stale lines for the trampoline bytes
 	 * the caller is about to copy in; the caller flushes again afterwards. */
@@ -486,6 +500,8 @@ void *kp_alloc_exec(unsigned long size)
 	memset(p, 0, size);
 
 	if (kp_make_executable(p, PAGE_ALIGN(size))) {
+		logke("alloc_exec: %lu bytes at %px cannot be made executable\n",
+		      size, p);
 		vfree(p);
 		return NULL;
 	}
