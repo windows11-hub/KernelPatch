@@ -490,7 +490,10 @@ static int kp_patch_data(void *dst, const void *src, size_t len)
 
 	/* Ensure the store has landed before the slot is torn down. */
 	dsb(ish);
-	clear_fixmap(FIX_TEXT_POKE0);
+	/* clear_fixmap() is a macro that expands to __set_fixmap(idx, 0, ...),
+	 * which would be a link-time reference to a symbol this kernel does not
+	 * export. Go through the resolved pointer instead. */
+	kp_set_fixmap_fn(FIX_TEXT_POKE0, 0, FIXMAP_PAGE_CLEAR);
 
 	kp_flush_dcache(addr, addr + len);
 	return 0;
