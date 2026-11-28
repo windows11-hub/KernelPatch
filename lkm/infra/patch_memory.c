@@ -403,24 +403,6 @@ static unsigned long kp_phys_from_virt(unsigned long addr)
 	}
 }
 
-/* Write @len bytes into kernel memory that may be mapped read-only.
- *
- * This used to go through set_fixmap_offset(FIX_TEXT_POKE0, ...) and
- * copy_to_kernel_nofault(). Neither is usable in a module on this kernel:
- *
- *   __set_fixmap            defined in arch/arm64/mm/fixmap.c, NOT exported
- *   copy_to_kernel_nofault  defined in mm/maccess.c,           NOT exported
- *
- * Both are referenced by the macros above, so even naming them compiles into
- * undefined symbols and the loader refuses the module.
- *
- * The page tables are ours to walk anyway (kp_leaf_of already does it for the
- * executable mapping), so do it here: find the leaf entry covering @dst,
- * temporarily set PTE_DBM and clear PTE_RDONLY, write the bytes, then put the
- * original protection back and flush the TLB. That is the same sequence the
- * kernel's own patch_mapping() uses, and it needs no helpers at all.
- */
-__attribute__((no_sanitize("cfi")))
 /* Write @len bytes into kernel text through the FIX_TEXT_POKE0 alias.
  *
  * Why not set_memory_rw(): on 6.6 arch/arm64/mm/pageattr.c change_memory_common()
@@ -444,12 +426,14 @@ __attribute__((no_sanitize("cfi")))
  * FIX_TEXT_POKE0, FIXMAP_PAGE_NORMAL) is a compile-time macro, so the fixmap
  * slot is the one this kernel's own headers define, not a guessed index.
  */
-static void (*kp_set_fixmap_fn)(unsigned int idx, unsigned long phys,
-				unsigned long prot);
+/* __set_fixmap takes a pgprot_t, which is a struct on arm64 - not an integer.
+ * Resolve the symbol and cast at the call site, where the real type is known. */
+typedef void (*kp_set_fixmap_t)(unsigned int idx, unsigned long phys, pgprot_t prot);
+static kp_set_fixmap_t kp_set_fixmap_fn;
 
 static void kp_set_fixmap_slot(unsigned int idx, unsigned long phys)
 {
-	kp_set_fixmap_fn(idx, phys, (unsigned long)FIXMAP_PAGE_NORMAL);
+	kp_set_fixmap_fn(idx, phys, FIXMAP_PAGE_NORMAL);
 }
 
 /* Physical address of a kernel-image symbol, for the fixmap mapping.
@@ -518,7 +502,7 @@ int kp_patch_memory_init(void)
 	if (!kp_swapper_pg_dir)
 		kp_swapper_pg_dir = (uint64_t *)kp_resolve_symbol("init_pg_dir");
 
-	kp_set_fixmap_fn = (void *)kp_resolve_symbol("__set_fixmap");
+	kp_set_fixmap_fn = (kp_set_fixmap_t)kp_resolve_symbol("__set_fixmap");
 	if (!kp_set_fixmap_fn)
 		logke("patch memory: __set_fixmap unresolved, text patching disabled\n");
 
