@@ -69,12 +69,14 @@
 #include <linux/module.h>
 #include <linux/string.h>
 #include <linux/types.h>
+#include <asm/cacheflush.h>
 
 #include "../include/kp_lkm.h"
 #include "../include/kp_call.h"
+#include "patch_memory.h"
 
 /* Instruction bytes, emitted by the assembler into these two stubs. */
-__attribute__((naked, no_sanitize("cfi"), used, noinline))
+__attribute__((naked, no_sanitize("cfi"), used)) __noinline
 static void kp_cfi_warn_stub(void)
 {
 	__asm__ __volatile__(
@@ -82,7 +84,7 @@ static void kp_cfi_warn_stub(void)
 		"ret\n\t");
 }
 
-__attribute__((naked, no_sanitize("cfi"), used, noinline))
+__attribute__((naked, no_sanitize("cfi"), used)) __noinline
 static void kp_cfi_nop_stub(void)
 {
 	__asm__ __volatile__("nop\n\t");
@@ -96,11 +98,7 @@ static unsigned long kp_cfi_report_addr;
 static u32 kp_cfi_report_orig[KP_CFI_PATCH_WORDS];
 
 /* set_memory_rw / set_memory_ro, resolved at runtime. */
-static int (*kp_cfi_mem_rw)(unsigned long addr, int numpages);
-static int (*kp_cfi_mem_ro)(unsigned long addr, int numpages);
 
-__attribute__((no_sanitize("cfi")))
-void *memcpy(void *dst, const void *src, __kernel_size_t n);
 
 /* Overwrite @nwords at @addr with @words, making the page writable around it.
  * Returns 0 on success. */
@@ -108,33 +106,14 @@ __attribute__((no_sanitize("cfi")))
 static int kp_cfi_write_words(unsigned long addr, const u32 *words, int nwords)
 {
 	unsigned long page = addr & PAGE_MASK;
-	int i;
 
-	if (!kp_cfi_mem_rw)
-		return -ENOENT;
-
-	/* Keep the whole write on one page: callers never straddle a boundary
-	 * because the patch is four words from a function entry, but assert it
-	 * anyway rather than corrupting a neighbouring mapping. */
-	if ((addr + nwords * 4 - 1) & PAGE_MASK != page)
+	/* One fixmap slot covers one page; the patch is four words at a function
+	 * entry so it never straddles, but check rather than corrupt. */
+	if (((addr + nwords * 4 - 1) & PAGE_MASK) != page)
 		return -EINVAL;
 
-	if (kp_cfi_mem_rw(page, 1))
-		return -EIO;
-
-	for (i = 0; i < nwords; i++)
-		WRITE_ONCE(*(u32 *)(addr + i * 4), words[i]);
-
-	/* Make the new instructions visible to every CPU before the page goes
-	 * read-only again. */
-	flush_icache_range(addr, addr + nwords * 4);
-
-	if (kp_cfi_mem_ro) {
-		/* -ENOTSUP here just means the mapping was not made read-only to
-		 * begin with; the instructions are already in place. */
-		(void)kp_cfi_mem_ro(page, 1);
-	}
-	return 0;
+	return kp_patch_text((void *)addr, words, nwords * 4,
+			     KP_PATCH_TEXT_FLUSH_DCACHE | KP_PATCH_TEXT_FLUSH_ICACHE);
 }
 
 __attribute__((no_sanitize("cfi")))
@@ -152,12 +131,15 @@ static int kp_cfi_neuter_report(void)
 		return -ENOENT;
 	}
 
-	kp_cfi_mem_rw = (void *)kallsyms_lookup_name("set_memory_rw");
-	kp_cfi_mem_ro = (void *)kallsyms_lookup_name("set_memory_ro");
-	if (!kp_cfi_mem_rw) {
-		logkw("cfi: set_memory_rw not found; cannot patch text\n");
-		return -ENOENT;
-	}
+	/* No set_memory_rw here.
+	 *
+	 * On 6.6 arch/arm64/mm/pageattr.c change_memory_common() requires the range
+	 * to be a VM_ALLOC (vmalloc/vmap) area and returns -EINVAL otherwise, so it
+	 * cannot make kernel .text writable. supatch targets 5.10, which has no
+	 * such check, which is why its recipe does not carry over.
+	 *
+	 * kp_patch_text() writes through the FIX_TEXT_POKE0 alias instead - the same
+	 * mechanism the kernel's own __aarch64_insn_write() uses. */
 
 	/* Bytes from the stubs, not from memory of what the encoding "should" be. */
 	memcpy(warn, (const void *)kp_cfi_warn_stub, sizeof(warn));
