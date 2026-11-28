@@ -130,7 +130,7 @@ static int kp_cfi_neuter_report(void)
 	void *addrs[KP_CFI_PATCH_WORDS];
 	uint32_t words[KP_CFI_PATCH_WORDS];
 	unsigned long addr;
-	int i;
+	int i, rc;
 
 	addr = kallsyms_lookup_name("report_cfi_failure");
 	if (!addr) {
@@ -167,10 +167,17 @@ static int kp_cfi_neuter_report(void)
 		words[i] = (i < 2) ? kp_cfi_warn_words[i] : kp_cfi_nop_word;
 	}
 
-	if (kp_patch_text((void *)addr, words, sizeof(words),
-			  KP_PATCH_TEXT_FLUSH_DCACHE | KP_PATCH_TEXT_FLUSH_ICACHE)) {
-		logkw("cfi: patch report_cfi_failure failed at %px\n", (void *)addr);
-		return -EIO;
+	/* hotpatch() is the safe path: it wraps the store in stop_machine(), so no
+	 * CPU is executing report_cfi_failure while its first words change.
+	 *
+	 * It is also the path already proven end-to-end by the smoke test at stage 3
+	 * - if hotpatch() works there it works here, whereas kp_patch_text() depends
+	 * on the page-table walk, which is exactly the part that has been fragile. */
+	rc = hotpatch(addrs, words, KP_CFI_PATCH_WORDS);
+	if (rc) {
+		logkw("cfi: hotpatch report_cfi_failure failed at %px rc=%d\n",
+		      (void *)addr, rc);
+		return rc;
 	}
 
 	kp_cfi_report_addr = addr;
@@ -185,11 +192,17 @@ static void kp_cfi_restore_report(void)
 	if (!kp_cfi_report_addr)
 		return;
 
-	if (!kp_patch_text((void *)kp_cfi_report_addr, kp_cfi_report_orig,
-			   sizeof(kp_cfi_report_orig),
-			   KP_PATCH_TEXT_FLUSH_DCACHE | KP_PATCH_TEXT_FLUSH_ICACHE))
-		logki("cfi: report_cfi_failure restored at %px\n",
-		      (void *)kp_cfi_report_addr);
+	{
+		void *addrs[KP_CFI_PATCH_WORDS];
+		int i;
+
+		for (i = 0; i < KP_CFI_PATCH_WORDS; i++)
+			addrs[i] = (void *)(kp_cfi_report_addr + i * 4);
+
+		if (!hotpatch(addrs, kp_cfi_report_orig, KP_CFI_PATCH_WORDS))
+			logki("cfi: report_cfi_failure restored at %px\n",
+			      (void *)kp_cfi_report_addr);
+	}
 
 	kp_cfi_report_addr = 0;
 }
