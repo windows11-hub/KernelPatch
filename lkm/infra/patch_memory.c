@@ -193,90 +193,100 @@ static uint64_t *kp_pte_of(uint64_t va)
  * accessor, because a block entry is a pud_t/pmd_t, not a pte_t. */
 enum kp_leaf_level { KP_LEAF_NONE = 0, KP_LEAF_P4D, KP_LEAF_PUD, KP_LEAF_PMD, KP_LEAF_PTE };
 
+/* Physical <-> virtual for the linear map.
+ *
+ * Both the original image-patch build and this file need to turn a page-table
+ * descriptor's physical address back into something dereferenceable. In the
+ * in-tree build that is virt_to_phys()/phys_to_virt(); here they are inline
+ * helpers built on PAGE_OFFSET and memstart_addr, both of which are reachable
+ * from a module, so use them directly rather than reimplementing the offset.
+ */
+static inline uint64_t kp_virt_to_phys(uint64_t va)
+{
+	return (uint64_t)__pa(va);
+}
+
+static inline uint64_t kp_phys_to_virt(uint64_t pa)
+{
+	return (uint64_t)__va(pa);
+}
+
+/* Walk the kernel page tables and return the address of the leaf entry
+ * covering @va, reporting which level it is.
+ *
+ * This is a port of pgtable_entry() from kernel/base/start.c of the original
+ * image-patch build - the version proven on this kernel family - adapted to be
+ * callable after boot.
+ *
+ * Two things matter here.
+ *
+ * First, the descriptor type comes from the low two bits alone:
+ *     0b11 table  -> descend
+ *     0b01 block  -> this level is the leaf
+ *     else        -> nothing mapped
+ * The *_bad() helpers must not be used. They ask "is this a page-table entry of
+ * the linear map", not "is this a valid table entry", and under the vmalloc
+ * region they reject good tables. That is what produced
+ *      patch_data: no PTE for ffffffe52a6ac564
+ * for an address that was in fact mapped, after which kp_make_executable()
+ * touched nothing and still reported success.
+ *
+ * Second, the walk is pure arithmetic on descriptors - no pgd_t/p4d_t/pud_t/
+ * pmd_t accessors. Those take a pointer to the *entry* and internally do
+ * pgd_page_vaddr(*pgd); calling them with a pointer to a local copy of the
+ * value, as this code used to, silently walks the wrong page.
+ */
 static enum kp_leaf_level kp_leaf_of(uint64_t va, uint64_t **out)
 {
-	pgd_t *pgd;
-	p4d_t *p4d;
-	pud_t *pud;
-	pmd_t *pmd;
-	uint64_t e;
+	const uint64_t pbits = 12;              /* 4K pages on this device */
+	const uint64_t pxd_bits = pbits - 3;    /* 9 index bits per level */
+	const uint64_t pxd_ptrs = 1ul << pxd_bits;
+	const int64_t first_lv = 4 - 4;         /* 39-bit VA: start at level 1 */
+	uint64_t pxd_va;
+	uint64_t pxd_entry_va = 0;
+	int64_t block_lv = 0;
+	int64_t lv;
 
 	*out = NULL;
 	if (!kp_swapper_pg_dir)
 		return KP_LEAF_NONE;
 
-	/* Walk by hand instead of with pgd_offset_k() and friends.
-	 *
-	 * Two reasons. pgd_offset_k() expands to &init_mm.pgd[...] and init_mm is
-	 * not exported, so it cannot be named at all. And the *_bad() helpers are
-	 * defined relative to the direct map: they test PTE_TYPE_MASK against
-	 * PTE_TYPE_PAGE, which is meaningful for the linear map but rejects
-	 * perfectly valid table entries under the vmalloc region.
-	 *
-	 * The crash this file used to produce proves the point -
-	 *
-	 *     patch_data: no PTE for ffffffe52a6ac564
-	 *
-	 * is a vmalloc address (pgd index 404). There was a PTE; *_bad() said
-	 * otherwise, kp_patch_text() returned -ENOENT, and every hook install
-	 * silently failed in exactly the window where the CFI shield was needed.
-	 *
-	 * So descend on the architectural validity bit alone (arm64 sets bit 0 for
-	 * any valid descriptor, table or leaf) and stop at whatever level yields a
-	 * leaf. Returns KP_LEAF_NONE only when a level really is empty.
-	 */
-#define KP_VALID(v)	((v) & 1UL)
+	pxd_va = (uint64_t)kp_swapper_pg_dir;
 
-	pgd = (pgd_t *)&kp_swapper_pg_dir[pgd_index(va)];
-	e = READ_ONCE(*(uint64_t *)pgd);
-	if (!KP_VALID(e))
-		return KP_LEAF_NONE;
-	if (pgd_leaf(*(pgd_t *)&e)) {
-		*out = (uint64_t *)pgd;
+	for (lv = first_lv; lv < 4; lv++) {
+		uint64_t shift = pxd_bits * (4 - lv) + 3;
+		uint64_t index = (va >> shift) & (pxd_ptrs - 1);
+		uint64_t desc;
+
+		pxd_entry_va = pxd_va + index * 8;
+		desc = READ_ONCE(*(uint64_t *)pxd_entry_va);
+
+		if ((desc & 0b11) == 0b11) {
+			/* Table: continue into the page it points at. Mask off the
+			 * attribute bits; 48-bit PA is what this SoC uses. */
+			uint64_t next_pa = desc & (((1ul << (48 - pbits)) - 1) << pbits);
+
+			pxd_va = kp_phys_to_virt(next_pa);
+		} else if ((desc & 0b11) == 0b01) {
+			/* Block: this entry is the mapping. */
+			block_lv = lv;
+			break;
+		} else {
+			return KP_LEAF_NONE;
+		}
+	}
+
+	if (block_lv) {
+		/* With 4K pages arm64 only allows blocks at lv1 (1G) and lv2 (2M). */
+		if (block_lv == 1)
+			return KP_LEAF_PUD;
+		if (block_lv == 2)
+			return KP_LEAF_PMD;
 		return KP_LEAF_P4D;
 	}
 
-	p4d = p4d_offset((pgd_t *)&e, va);
-	e = READ_ONCE(*(uint64_t *)p4d);
-	if (!KP_VALID(e))
-		return KP_LEAF_NONE;
-#if defined(p4d_leaf)
-	if (p4d_leaf(*(p4d_t *)&e)) {
-		*out = (uint64_t *)p4d;
-		return KP_LEAF_P4D;
-	}
-#endif
-
-	pud = pud_offset((p4d_t *)&e, va);
-	e = READ_ONCE(*(uint64_t *)pud);
-	if (!KP_VALID(e))
-		return KP_LEAF_NONE;
-	if (pud_leaf(*(pud_t *)&e) || pud_sect(*(pud_t *)&e)) {
-		*out = (uint64_t *)pud;
-		return KP_LEAF_PUD;
-	}
-
-	pmd = pmd_offset((pud_t *)&e, va);
-	e = READ_ONCE(*(uint64_t *)pmd);
-	if (!KP_VALID(e))
-		return KP_LEAF_NONE;
-	if (pmd_leaf(*(pmd_t *)&e) || pmd_sect(*(pmd_t *)&e)) {
-		*out = (uint64_t *)pmd;
-		return KP_LEAF_PMD;
-	}
-
-	{
-		pte_t *pte = pte_offset_kernel((pmd_t *)&e, va);
-
-		if (!pte)
-			return KP_LEAF_NONE;
-		e = READ_ONCE(*(uint64_t *)pte);
-		if (!KP_VALID(e))
-			return KP_LEAF_NONE;
-		*out = (uint64_t *)pte;
-		return KP_LEAF_PTE;
-	}
-#undef KP_VALID
+	*out = (uint64_t *)pxd_entry_va;
+	return KP_LEAF_PTE;
 }
 
 /* Rewrite one leaf entry, preserving everything except the bits we own. */
