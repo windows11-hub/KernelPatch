@@ -24,8 +24,7 @@ kernelpatch-objs := \
 	core/smoke.o \
 	infra/kp_globals.o \
 	infra/symbol_resolver.o \
-	infra/patch_memory.o\
-		infra/cfi_guard.o \
+	infra/patch_memory.o \
 	infra/sha256.o \
 	infra/secpass.o \
 	manager/apk_sign.o \
