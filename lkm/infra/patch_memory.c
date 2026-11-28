@@ -421,45 +421,92 @@ static unsigned long kp_phys_from_virt(unsigned long addr)
  * kernel's own patch_mapping() uses, and it needs no helpers at all.
  */
 __attribute__((no_sanitize("cfi")))
+/* Write @len bytes into kernel text through the FIX_TEXT_POKE0 alias.
+ *
+ * Why not set_memory_rw(): on 6.6 arch/arm64/mm/pageattr.c change_memory_common()
+ * rejects anything that is not a VM_ALLOC (vmalloc/vmap) area:
+ *
+ *     area = find_vm_area((void *)addr);
+ *     if (!area || !(area->flags & VM_ALLOC))
+ *             return -EINVAL;
+ *
+ * Kernel .text is a linear-map section mapping, so it fails that test. The
+ * recipe that works on 5.10 - which is what supatch targets - does not transfer,
+ * because 5.10 had no such restriction.
+ *
+ * What the kernel itself does on 6.6 is __aarch64_insn_write(): map the target's
+ * physical page at FIX_TEXT_POKE0 and store through that alias. The original
+ * mapping is never made writable, so no CPU can observe a writable text page.
+ *
+ * __set_fixmap is the only external piece; it is not exported, but kallsyms
+ * returns its address and it can then be called normally - the same route
+ * supatch uses for set_memory_rw. Everything else here (__fix_to_virt,
+ * FIX_TEXT_POKE0, FIXMAP_PAGE_NORMAL) is a compile-time macro, so the fixmap
+ * slot is the one this kernel's own headers define, not a guessed index.
+ */
+static void (*kp_set_fixmap_fn)(unsigned int idx, unsigned long phys,
+				unsigned long prot);
+
+static void kp_set_fixmap_slot(unsigned int idx, unsigned long phys)
+{
+	kp_set_fixmap_fn(idx, phys, (unsigned long)FIXMAP_PAGE_NORMAL);
+}
+
+/* Physical address of a kernel-image symbol, for the fixmap mapping.
+ * __pa_symbol() is __pa() for the image on arm64; both are inline arithmetic
+ * over kimage_voffset, which is a variable, not a symbol need. */
 static int kp_patch_data(void *dst, const void *src, size_t len)
 {
 	unsigned long addr = (unsigned long)dst;
+	unsigned long page = addr & PAGE_MASK;
 	unsigned long off = addr & ~PAGE_MASK;
+	unsigned long pa;
+	void *alias;
 	uint64_t *ent = NULL;
 	enum kp_leaf_level lvl;
-	uint64_t orig;
-	uint64_t tmp;
+	uint64_t entry;
+	unsigned long pfn_pa;
 
 	if (!dst || !len)
 		return -EINVAL;
 
-	lvl = kp_leaf_of(addr, &ent);
+	/* One fixmap slot covers one page. The kernel never patches across a
+	 * boundary from here - four words at a function entry - so refuse rather
+	 * than silently splitting. */
+	if (off + len > PAGE_SIZE)
+		return -EINVAL;
+
+	/* The physical page backing @page, taken from the page tables. This works
+	 * for linear-map text, module text and vmalloc alike, so the same code
+	 * path serves both hook trampolines and kernel text. */
+	lvl = kp_leaf_of(page, &ent);
 	if (lvl != KP_LEAF_PTE || !ent) {
-		/* Only PTE leaves are patched. A block mapping would need the whole
-		 * 2M/1G page to be split first, which this module never has to do:
-		 * the targets are vmalloc pages and small .rodata tables. */
 		logke("patch_data: no PTE for %px\n", dst);
 		return -ENOENT;
 	}
+	entry = READ_ONCE(*ent);
+	if (!(entry & 0x1)) {
+		logke("patch_data: entry not valid for %px\n", dst);
+		return -ENOENT;
+	}
+	pfn_pa = entry & 0x0000FFFFFFFFF000UL;
+	pa = pfn_pa + off;
 
-	orig = READ_ONCE(*ent);
+	if (!kp_set_fixmap_fn) {
+		logke("patch_data: __set_fixmap unresolved\n");
+		return -ENOENT;
+	}
 
-	/* Writable + dirty at EL1. DBM=1 with RDONLY=0 is the arm64 hardware
-	 * dirty-bit way to allow stores; it is what the kernel's set_memory_rw
-	 * ends up doing on a PTE. */
-	tmp = (orig | KP_PTE_DBM) & ~KP_PTE_RDONLY;
-	tmp |= KP_PTE_UXN;		/* keep EL0 out of it */
-	set_pte((pte_t *)ent, __pte(tmp));
-	flush_tlb_kernel_range(addr & PAGE_MASK, (addr & PAGE_MASK) + PAGE_SIZE);
+	kp_set_fixmap_slot(FIX_TEXT_POKE0, pa & PAGE_MASK);
+
+	/* __fix_to_virt(FIX_TEXT_POKE0) + offset inside the page. */
+	alias = (void *)(__fix_to_virt(FIX_TEXT_POKE0) + off);
+
+	memcpy(alias, src, len);
+
+	/* Ensure the store has landed before the slot is torn down. */
 	dsb(ish);
-
-	memcpy((void *)(addr & PAGE_MASK) + off, src, len);
-
-	/* Put the original protection back and flush again so no stale writable
-	 * translation survives on any CPU. */
-	set_pte((pte_t *)ent, __pte(orig));
-	flush_tlb_kernel_range(addr & PAGE_MASK, (addr & PAGE_MASK) + PAGE_SIZE);
-	dsb(ish);
+	clear_fixmap(FIX_TEXT_POKE0);
 
 	kp_flush_dcache(addr, addr + len);
 	return 0;
@@ -471,7 +518,12 @@ int kp_patch_memory_init(void)
 	if (!kp_swapper_pg_dir)
 		kp_swapper_pg_dir = (uint64_t *)kp_resolve_symbol("init_pg_dir");
 
-	logki("patch memory: swapper_pg_dir=%px\n", (void *)kp_swapper_pg_dir);
+	kp_set_fixmap_fn = (void *)kp_resolve_symbol("__set_fixmap");
+	if (!kp_set_fixmap_fn)
+		logke("patch memory: __set_fixmap unresolved, text patching disabled\n");
+
+	logki("patch memory: swapper_pg_dir=%px __set_fixmap=%px\n",
+	      (void *)kp_swapper_pg_dir, (void *)kp_set_fixmap_fn);
 	if (!kp_swapper_pg_dir)
 		logke("patch memory: no swapper page tables, data patching and "
 		      "executable-mapping control disabled\n");
