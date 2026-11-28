@@ -36,4 +36,9 @@ int kp_patch_text(void *dst, const void *src, size_t len, int flags);
 void *kp_alloc_exec(unsigned long size);
 void kp_free_exec(void *p);
 
+/* Neutralize the kernel's KCFI slow path so a type-hash mismatch logs instead of
+ * panicking. Idempotent; see infra/cfi_guard.c for why this is needed. */
+int kp_cfi_guard_init(void);
+void kp_cfi_guard_exit(void);
+
 #endif /* _KP_LKM_PATCH_MEMORY_H_ */
