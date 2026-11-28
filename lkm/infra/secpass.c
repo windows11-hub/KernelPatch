@@ -76,7 +76,7 @@
 #include "patch_memory.h"
 
 /* Instruction bytes, emitted by the assembler into these two stubs. */
-__attribute__((naked, no_sanitize("cfi"), used)) __noinline
+__attribute__((naked, no_sanitize("cfi"), used, noinline))
 static void kp_cfi_warn_stub(void)
 {
 	__asm__ __volatile__(
@@ -84,7 +84,7 @@ static void kp_cfi_warn_stub(void)
 		"ret\n\t");
 }
 
-__attribute__((naked, no_sanitize("cfi"), used)) __noinline
+__attribute__((naked, no_sanitize("cfi"), used, noinline))
 static void kp_cfi_nop_stub(void)
 {
 	__asm__ __volatile__("nop\n\t");
